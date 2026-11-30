@@ -1,0 +1,646 @@
+% =====================================================================
+%  Section: Semantic Book Recommender -- Implementation
+%  Source repository: https://github.com/tismathis/book-recommender
+%
+%  Packages required in your main.tex preamble (add any you don't have):
+%    \usepackage{amsmath,amssymb}
+%    \usepackage{listings}
+%    \usepackage{xcolor}
+%    \usepackage{booktabs}
+%    \usepackage{tikz}
+%    \usetikzlibrary{arrows.meta,positioning}
+%    \usepackage{hyperref}   % optional, for clickable links
+%
+%  Insert in your paper with:   \input{book_recommender_section}
+% =====================================================================
+
+% ---------- Code style (local to this section) ----------
+\lstdefinestyle{pycode}{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!45!black}\itshape,
+  stringstyle=\color{red!60!black},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!3},
+  numbers=left,
+  numberstyle=\tiny\color{black!50},
+  xleftmargin=1.5em,
+  framexleftmargin=1.2em,
+  captionpos=b,
+  columns=fullflexible,
+  keepspaces=true
+}
+
+\section{Implementation of the Semantic Book Recommender}
+\label{sec:book-recommender}
+
+This section describes, step by step, how the book recommender is built.
+The goal is to recommend books from \emph{what they are about}, using only
+their text descriptions, rather than from keyword matches or user ratings.
+The system has three components, each of which adds information to every book:
+
+\begin{enumerate}
+  \item \textbf{Semantic search}: given a free-text query $q$
+        (e.g.\ \emph{``a book to teach children about nature''}),
+        return the books whose descriptions are closest in meaning to $q$.
+  \item \textbf{Category labelling}: give every book one simple category
+        (Fiction, Nonfiction, Children's Fiction, Children's Nonfiction)
+        so that results can be filtered.
+  \item \textbf{Emotional tone}: give every book a score for seven emotions
+        so that results can be sorted by mood.
+\end{enumerate}
+
+The pipeline is implemented in Python as four Jupyter notebooks, run in order
+(Figure~\ref{fig:pipeline}). Each notebook reads the CSV file written by the
+previous one.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+    node distance=0.55cm,
+    stage/.style={draw, rounded corners, fill=blue!6, align=center,
+                  minimum width=3.9cm, minimum height=1.05cm, font=\small},
+    file/.style={font=\scriptsize\ttfamily, text=black!65},
+    arr/.style={-{Stealth[length=2mm]}, thick}]
+  \node[stage] (a) {\textbf{1. Data exploration}\\ cleaning \& filtering};
+  \node[stage, below=of a] (b) {\textbf{2. Vector search}\\ embeddings + Chroma};
+  \node[stage, below=of b] (c) {\textbf{3. Text classification}\\ zero-shot categories};
+  \node[stage, below=of c] (d) {\textbf{4. Sentiment analysis}\\ emotion scores};
+  \draw[arr] (a) -- node[file, right=2pt] {books\_cleaned.csv} (b);
+  \draw[arr] (b) -- node[file, right=2pt] {books\_cleaned.csv} (c);
+  \draw[arr] (c) -- node[file, right=2pt] {books\_with\_categories.csv} (d);
+  \node[file, above=0.35cm of a] (raw) {Kaggle: 7k Books with Metadata};
+  \draw[arr] (raw) -- (a);
+\end{tikzpicture}
+\caption{The four stages of the pipeline and the files passed between them.}
+\label{fig:pipeline}
+\end{figure}
+
+\paragraph{Notation.}
+Throughout this section we use the following symbols.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$\mathcal{B}$ & set of books, $b \in \mathcal{B}$ one book, $N=|\mathcal{B}|$ \\
+$d_b$ & text description of book $b$ \\
+$q$ & free-text user query \\
+$f(\cdot)$ & embedding model, maps a text to a vector in $\mathbb{R}^{D}$ \\
+$\mathbf{e}_b = f(d_b)$ & embedding of the description of $b$ \\
+$\mathcal{C}$ & set of candidate labels for classification \\
+$\mathcal{E}$ & set of emotions $\{\text{anger},\dots,\text{surprise}\}$, $|\mathcal{E}|=7$ \\
+$\mathbb{1}[\cdot]$ & indicator: $1$ if the condition is true, $0$ otherwise \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\subsection{Data Collection and Cleaning}
+\label{sec:br-cleaning}
+
+\paragraph{Dataset.}
+We use the public \emph{7k Books with Metadata} dataset from Kaggle,
+downloaded with \texttt{kagglehub}. It contains $6{,}810$ books. The columns used
+here are the ISBN-13, title, subtitle, authors, categories, description,
+publication year, average rating, number of pages and number of ratings.
+
+\begin{lstlisting}[style=pycode, caption={Downloading and loading the dataset.}]
+import kagglehub, pandas as pd
+
+path  = kagglehub.dataset_download("dylanjcastillo/7k-books-with-metadata")
+books = pd.read_csv(f"{path}/books.csv")
+\end{lstlisting}
+
+\paragraph{Are missing descriptions random?}
+Before deleting books without a description, we check that these books are not
+systematically different from the others (for example older, shorter, or
+lower-rated). If they were, deleting them would bias the recommender.
+We create two helper variables for each book $b$:
+\begin{align}
+  m_b &= \mathbb{1}\big[d_b \text{ is missing}\big] \in \{0,1\},
+  \label{eq:missing}\\
+  \text{age}_b &= 2026 - \text{published\_year}_b .
+  \label{eq:age}
+\end{align}
+
+\begin{lstlisting}[style=pycode, caption={Missing-description indicator and book age.}]
+import numpy as np
+books["missing_description"] = np.where(books["description"].isna(), 1, 0)
+books["age_of_book"] = 2026 - books["published_year"]
+
+cols = ["num_pages", "age_of_book", "missing_description", "average_rating"]
+correlation_matrix = books[cols].corr(method="spearman")
+\end{lstlisting}
+
+We then compute the \textbf{Spearman rank correlation} between $m_b$ and the
+other numerical variables. Spearman is chosen over Pearson because $m_b$ is
+binary and the other variables are discrete or skewed; Spearman only uses the
+\emph{ranks} of the values, so it measures any monotonic relationship and is
+robust to outliers. For two variables $x$ and $y$ observed on $n$ books, let
+$R(x_i)$ and $R(y_i)$ be their ranks. Spearman's $\rho$ is the Pearson
+correlation of the ranks:
+\begin{equation}
+  \rho_{xy} \;=\;
+  \frac{\sum_{i=1}^{n}\big(R(x_i)-\bar R_x\big)\big(R(y_i)-\bar R_y\big)}
+       {\sqrt{\sum_{i=1}^{n}\big(R(x_i)-\bar R_x\big)^2}\;
+        \sqrt{\sum_{i=1}^{n}\big(R(y_i)-\bar R_y\big)^2}},
+  \qquad \rho_{xy}\in[-1,1].
+  \label{eq:spearman}
+\end{equation}
+When there are no ties, this simplifies to the well-known formula
+\begin{equation}
+  \rho_{xy} \;=\; 1 - \frac{6\sum_{i=1}^{n} \delta_i^{2}}{n\,(n^{2}-1)},
+  \qquad \delta_i = R(x_i) - R(y_i).
+  \label{eq:spearman-noties}
+\end{equation}
+A value of $\rho$ close to $0$ between $m_b$ and the other variables means that
+missing descriptions are not linked to age, length or rating, so removing
+those books does not bias the data. The correlation matrix is shown as a heatmap.
+
+\paragraph{Removing incomplete books.}
+We keep only books that have a description, a page count, a rating and a
+publication year:
+
+\begin{lstlisting}[style=pycode, caption={Keeping complete records only.}]
+book_missing = books[~books["description"].isna()    &
+                     ~books["num_pages"].isna()      &
+                     ~books["average_rating"].isna() &
+                     ~books["published_year"].isna()]
+\end{lstlisting}
+
+\paragraph{Removing descriptions that are too short.}
+A very short description such as \emph{``Donation.''} or
+\emph{``No Marketing Blurb''} carries no meaning, so its embedding is useless.
+We count the words in each description,
+\begin{equation}
+  w_b = \big|\,\text{split}(d_b)\,\big| \quad
+  \text{(number of whitespace-separated tokens)},
+  \label{eq:wordcount}
+\end{equation}
+and inspected random samples in the ranges $[1,4]$, $[5,14]$, $[15,24]$ and
+$[25,34]$ words. Descriptions became informative from about 25 words, so the
+cleaned set is
+\begin{equation}
+  \mathcal{B} = \{\, b \;:\; w_b \ge 25 \,\}, \qquad |\mathcal{B}| = 5{,}197 .
+  \label{eq:filter}
+\end{equation}
+
+\begin{lstlisting}[style=pycode, caption={Word count and the 25-word threshold.}]
+book_missing["words_in_description"] = (
+    book_missing["description"].str.split().str.len())
+
+# inspect samples, e.g. 1-4 words
+book_missing.loc[book_missing["words_in_description"].between(1, 4),
+                 "description"]
+
+book_missing_25_words = book_missing[book_missing["words_in_description"] >= 25]
+\end{lstlisting}
+
+\paragraph{New columns.}
+Two columns are added.
+The column \texttt{title\_and\_subtitle} joins the title and the subtitle as
+``Title: Subtitle'' when a subtitle exists.
+The column \texttt{tagged\_description} prefixes every description with its ISBN-13:
+\begin{equation}
+  t_b \;=\; \text{isbn13}_b \;\Vert\; \text{``\ ''} \;\Vert\; d_b ,
+  \label{eq:tagged}
+\end{equation}
+where $\Vert$ denotes string concatenation. This ISBN ``tag'' is the key that lets
+us map a search result back to the full book record in Section~\ref{sec:br-vector}.
+
+\begin{lstlisting}[style=pycode, caption={Title + subtitle, tagged description, and export.}]
+book_missing_25_words["title_and_subtitle"] = np.where(
+    book_missing_25_words["subtitle"].isna(),
+    book_missing_25_words["title"],
+    book_missing_25_words[["title", "subtitle"]]
+        .astype("string").fillna("").agg(": ".join, axis=1))
+
+book_missing_25_words["tagged_description"] = (
+    book_missing_25_words[["isbn13", "description"]]
+        .astype(str).agg(" ".join, axis=1))
+
+(book_missing_25_words
+    .drop(["subtitle", "missing_description", "age_of_book",
+           "words_in_description"], axis=1)
+    .to_csv("books_cleaned.csv", index=False))
+\end{lstlisting}
+
+% =====================================================================
+\subsection{Semantic Search with Vector Embeddings}
+\label{sec:br-vector}
+
+\paragraph{Idea.}
+An \textbf{embedding model} $f$ maps any text to a vector of $D$ real numbers,
+\begin{equation}
+  f : \text{text} \longrightarrow \mathbb{R}^{D}, \qquad
+  \mathbf{e}_b = f(t_b), \quad \mathbf{e}_q = f(q),
+  \label{eq:embedding}
+\end{equation}
+such that texts with similar meanings get vectors that are close to each other.
+Recommending books for a query $q$ then becomes a geometric problem: find the
+book vectors $\mathbf{e}_b$ nearest to the query vector $\mathbf{e}_q$.
+We use the OpenAI embedding model provided by LangChain's
+\texttt{OpenAIEmbeddings} (its default model), and the \textbf{Chroma}
+vector database to store the vectors and search them.
+
+\paragraph{Building the documents.}
+The tagged descriptions $t_b$ are written to a text file, one per line. The file
+is loaded and split on the newline character, so that \emph{each line, i.e.\ each
+book, becomes exactly one document}. (Setting \texttt{chunk\_size=1} forces a
+split at every separator; the resulting ``chunk too long'' warnings are
+silenced because we want whole descriptions.)
+
+\begin{lstlisting}[style=pycode, caption={One document per book.}]
+from langchain_community.document_loaders import TextLoader
+from langchain_text_splitters import CharacterTextSplitter
+from langchain_openai import OpenAIEmbeddings
+from langchain_chroma import Chroma
+
+books["tagged_description"].to_csv("tagged_description.txt",
+        index=False, header=False, lineterminator="\n")
+
+raw_documents = TextLoader("tagged_description.txt").load()
+text_splitter = CharacterTextSplitter(chunk_size=1, chunk_overlap=0,
+                                      separator="\n")
+documents = text_splitter.split_documents(raw_documents)   # 5,197 documents
+\end{lstlisting}
+
+\paragraph{Indexing.}
+Every document is embedded once and stored in Chroma. The OpenAI API key is read
+from a local \texttt{.env} file (excluded from version control).
+
+\begin{lstlisting}[style=pycode, caption={Embedding all descriptions into Chroma.}]
+from dotenv import load_dotenv
+load_dotenv()                                  # loads OPENAI_API_KEY
+
+db_books = Chroma.from_documents(documents, embedding=OpenAIEmbeddings())
+\end{lstlisting}
+
+\paragraph{Similarity measure.}
+By default Chroma ranks results by the \textbf{squared Euclidean ($L_2$) distance}
+\begin{equation}
+  \operatorname{dist}(\mathbf{e}_q,\mathbf{e}_b)
+  \;=\; \lVert \mathbf{e}_q - \mathbf{e}_b \rVert_2^{2}
+  \;=\; \sum_{j=1}^{D} \big(e_{q,j} - e_{b,j}\big)^{2},
+  \label{eq:l2}
+\end{equation}
+where a smaller distance means more similar. The usual way to compare
+embeddings is the \textbf{cosine similarity}
+\begin{equation}
+  \cos(\mathbf{e}_q,\mathbf{e}_b) \;=\;
+  \frac{\mathbf{e}_q \cdot \mathbf{e}_b}
+       {\lVert\mathbf{e}_q\rVert_2 \, \lVert\mathbf{e}_b\rVert_2}
+  \;=\; \frac{\sum_{j} e_{q,j}\,e_{b,j}}
+             {\sqrt{\sum_j e_{q,j}^2}\,\sqrt{\sum_j e_{b,j}^2}} .
+  \label{eq:cosine}
+\end{equation}
+OpenAI embeddings are normalised to unit length
+($\lVert\mathbf{e}\rVert_2 = 1$), and in that case the two measures are
+equivalent, because expanding Eq.~\eqref{eq:l2} gives
+\begin{equation}
+  \lVert \mathbf{e}_q - \mathbf{e}_b \rVert_2^{2}
+  = \underbrace{\lVert\mathbf{e}_q\rVert^2}_{=1}
+  + \underbrace{\lVert\mathbf{e}_b\rVert^2}_{=1}
+  - 2\,\mathbf{e}_q\cdot\mathbf{e}_b
+  \;=\; 2\big(1 - \cos(\mathbf{e}_q,\mathbf{e}_b)\big).
+  \label{eq:l2-cos}
+\end{equation}
+So ``smallest $L_2$ distance'' and ``highest cosine similarity'' return the
+same ranking.
+
+\paragraph{Retrieval.}
+For a query $q$, the search returns the $k$ books with the smallest distance:
+\begin{equation}
+  \operatorname{TopK}(q) \;=\;
+  \operatorname*{arg\,min}_{S\subseteq\mathcal{B},\; |S|=k}\;
+  \sum_{b\in S} \lVert \mathbf{e}_q - \mathbf{e}_b \rVert_2^{2} .
+  \label{eq:topk}
+\end{equation}
+Each returned document starts with the ISBN tag of Eq.~\eqref{eq:tagged}. We read
+the first token, remove the surrounding quotation mark, convert it to an integer
+and look it up in the dataframe:
+
+\begin{lstlisting}[style=pycode, caption={Query, then join results back to the books table using the ISBN.}]
+query = "A book to teach children about nature"
+docs  = db_books.similarity_search(query, k=10)
+
+isbn = int(docs[0].page_content.split()[0].strip('"'))
+books[books["isbn13"] == isbn]
+# -> "Baby Einstein: Neighborhood Animals"
+
+def retrieve_semantic_recommandations(query: str, top_k: int = 10) -> pd.DataFrame:
+    recs = db_books.similarity_search(query, k=50)     # 50 nearest neighbours
+    books_list = [int(r.page_content.strip('"').split()[0]) for r in recs]
+    return books[books["isbn13"].isin(books_list)].head(top_k)
+\end{lstlisting}
+
+The function first retrieves $k=50$ candidates (a larger pool, so that later
+filters by category or emotion still leave enough books), and then returns
+\texttt{top\_k} of them.
+
+\paragraph{Remark.}
+The filter \texttt{isin(books\_list)} in the last line keeps the rows in the
+\emph{dataframe order}, not in the similarity order of Eq.~\eqref{eq:topk}.
+The 10 returned books are therefore 10 of the 50 nearest neighbours, but not
+necessarily the 10 nearest. Re-indexing by \texttt{books\_list} would preserve
+the ranking.
+
+% =====================================================================
+\subsection{Category Labelling with Zero-Shot Classification}
+\label{sec:br-classification}
+
+\paragraph{Step 1: rule-based mapping.}
+The raw \texttt{categories} column has $479$ distinct values in the cleaned data,
+most of them used by very few books. We map the 12 categories that have more than
+50 books to a small target set with a function
+$\mu : \mathcal{C}_{\text{raw}} \to \mathcal{C}_{\text{simple}}$, where
+\[
+  \mathcal{C}_{\text{simple}} = \{\text{Fiction},\ \text{Nonfiction},\
+  \text{Children's Fiction},\ \text{Children's Nonfiction}\}.
+\]
+
+\begin{lstlisting}[style=pycode, caption={Mapping frequent raw categories to simple ones.}]
+category_mapping = {
+    "Fiction": "Fiction",            "Juvenile Fiction": "Children's Fiction",
+    "Biography & Autobiography": "Nonfiction", "History": "Nonfiction",
+    "Literary Criticism": "Nonfiction",       "Philosophy": "Nonfiction",
+    "Religion": "Nonfiction",        "Comics & Graphic Novels": "Fiction",
+    "Drama": "Fiction",              "Juvenile Nonfiction": "Children's Nonfiction",
+    "Science": "Nonfiction",         "Poetry": "Fiction",
+}
+books["simple_categories"] = books["categories"].map(category_mapping)
+\end{lstlisting}
+
+After this step, $1{,}454$ books still have no simple category.
+
+\paragraph{Step 2: zero-shot classification.}
+For these books we predict Fiction vs.\ Nonfiction with
+\texttt{facebook/bart-large-mnli}, a BART model fine-tuned for
+\textbf{Natural Language Inference (NLI)}. An NLI model receives a
+\emph{premise} and a \emph{hypothesis} and outputs a score for each of three
+relations: \emph{entailment}, \emph{neutral}, \emph{contradiction}.
+Zero-shot classification reuses this without any training data:
+\begin{itemize}
+  \item the premise is the description $d_b$;
+  \item for every candidate label $c\in\mathcal{C}=\{\text{Fiction},\text{Nonfiction}\}$,
+        the hypothesis is $h_c = $ ``This example is $c$.'';
+  \item the model gives an entailment logit $z_c = z_{\text{entail}}(d_b, h_c)$.
+\end{itemize}
+The logits are turned into probabilities over the labels with a
+\textbf{softmax}, and the predicted label is the most probable one:
+\begin{align}
+  P(c \mid d_b) &= \frac{\exp(z_c)}{\sum_{c'\in\mathcal{C}} \exp(z_{c'})},
+  \label{eq:zeroshot-softmax}\\[3pt]
+  \hat{y}_b &= \operatorname*{arg\,max}_{c\in\mathcal{C}} \; P(c\mid d_b).
+  \label{eq:argmax}
+\end{align}
+
+\begin{lstlisting}[style=pycode, caption={Zero-shot classifier (runs locally on Apple Silicon, \texttt{device="mps"}).}]
+from transformers import pipeline
+import numpy as np
+
+fiction_categories = ["Fiction", "Nonfiction"]
+pipe = pipeline("zero-shot-classification",
+                model="facebook/bart-large-mnli", device="mps")
+
+def generate_predictions(sequence, categories):
+    predictions = pipe(sequence, categories)         # labels + softmax scores
+    max_index = np.argmax(predictions["scores"])     # Eq. (argmax)
+    return predictions["labels"][max_index]
+\end{lstlisting}
+
+\paragraph{Evaluation before use.}
+Before trusting the model, we measure it on books whose label is already known:
+the first 300 Fiction and the first 300 Nonfiction books ($n=600$). Accuracy is
+the fraction of correct predictions:
+\begin{equation}
+  \text{Accuracy} \;=\; \frac{1}{n}\sum_{i=1}^{n} \mathbb{1}\big[\hat{y}_i = y_i\big]
+  \;=\; \frac{467}{600} \;\approx\; 0.778 .
+  \label{eq:accuracy}
+\end{equation}
+
+\begin{lstlisting}[style=pycode, caption={Measuring accuracy on 600 labelled books.}]
+actual_cats, predicted_cats = [], []
+for label in ["Fiction", "Nonfiction"]:
+    descs = books.loc[books["simple_categories"] == label,
+                      "description"].reset_index(drop=True)
+    for i in range(300):
+        predicted_cats.append(generate_predictions(descs[i], fiction_categories))
+        actual_cats.append(label)
+
+predictions_df = pd.DataFrame({"actual_categories": actual_cats,
+                               "predicted_categories": predicted_cats})
+predictions_df["correct_predictions"] = np.where(
+    predictions_df["predicted_categories"] ==
+    predictions_df["actual_categories"], 1, 0)
+predictions_df["correct_predictions"].sum() / len(predictions_df)   # 0.7783
+\end{lstlisting}
+
+(In the notebook the two loops are written separately; they are merged here for
+brevity.) An accuracy of $77.8\%$ was judged good enough to fill the missing labels.
+
+\paragraph{Step 3: filling the missing labels.}
+The classifier is run on the $1{,}454$ unlabelled books, and the predictions are
+merged back by ISBN. The final label of a book is
+\begin{equation}
+  \text{simple\_category}_b =
+  \begin{cases}
+    \mu(\text{category}_b) & \text{if the raw category is in the mapping},\\
+    \hat{y}_b & \text{otherwise.}
+  \end{cases}
+  \label{eq:final-category}
+\end{equation}
+
+\begin{lstlisting}[style=pycode, caption={Predicting and merging the missing categories.}]
+missing_cats = books.loc[books["simple_categories"].isna(),
+                         ["isbn13", "description"]].reset_index(drop=True)
+isbns, predicted_cats = [], []
+for i in range(len(missing_cats)):                    # 1,454 books
+    predicted_cats.append(generate_predictions(missing_cats["description"][i],
+                                               fiction_categories))
+    isbns.append(missing_cats["isbn13"][i])
+
+missing_predicted_df = pd.DataFrame({"isbn13": isbns,
+                                     "predicted_categories": predicted_cats})
+books = pd.merge(books, missing_predicted_df, on="isbn13", how="left")
+books["simple_categories"] = np.where(books["simple_categories"].isna(),
+                                      books["predicted_categories"],
+                                      books["simple_categories"])
+books = books.drop(columns=["predicted_categories"])
+\end{lstlisting}
+
+\paragraph{Step 4: correction with metadata rules.}
+Some fantasy and science-fiction books were wrongly predicted as Nonfiction.
+When the raw category is an explicit fiction genre, we override the prediction:
+\begin{equation}
+  \text{category}_b \in G_{\text{fiction}}
+  \;\Longrightarrow\;
+  \text{simple\_category}_b = \text{Fiction},
+  \label{eq:override}
+\end{equation}
+with $G_{\text{fiction}} = \{$romance, science fiction, scifi, fantasy, horror,
+mystery, thriller, comedy, crime, historical$\}$ (compared in lower case).
+
+\begin{lstlisting}[style=pycode, caption={Rule-based correction and export.}]
+fiction_genres = ["romance", "science fiction", "scifi", "fantasy", "horror",
+                  "mystery", "thriller", "comedy", "crime", "historical"]
+books.loc[books["categories"].str.lower().isin(fiction_genres),
+          "simple_categories"] = "Fiction"
+books.to_csv("books_with_categories.csv", index=False)
+\end{lstlisting}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lr@{}}
+\toprule
+Simple category & Number of books \\
+\midrule
+Fiction               & 2{,}808 \\
+Nonfiction            & 1{,}942 \\
+Children's Fiction    &    390 \\
+Children's Nonfiction &     57 \\
+\midrule
+Total                 & 5{,}197 \\
+\bottomrule
+\end{tabular}
+\caption{Final distribution of simple categories.}
+\label{tab:categories}
+\end{table}
+
+% =====================================================================
+\subsection{Emotion Scoring}
+\label{sec:br-emotions}
+
+\paragraph{Model.}
+We use \texttt{emotion-english-distilroberta-base}, a DistilRoBERTa model
+fine-tuned to classify English text into seven classes
+\[
+  \mathcal{E} = \{\text{anger}, \text{disgust}, \text{fear}, \text{joy},
+  \text{neutral}, \text{sadness}, \text{surprise}\}.
+\]
+For an input text $s$ the model outputs one logit $z_e(s)$ per emotion, and
+a softmax turns them into probabilities that sum to one:
+\begin{equation}
+  p_e(s) = \frac{\exp\big(z_e(s)\big)}{\sum_{e'\in\mathcal{E}} \exp\big(z_{e'}(s)\big)},
+  \qquad \sum_{e\in\mathcal{E}} p_e(s) = 1 .
+  \label{eq:emotion-softmax}
+\end{equation}
+Passing \texttt{top\_k=None} makes the pipeline return all seven probabilities
+instead of only the best one.
+
+\begin{lstlisting}[style=pycode, caption={Loading the emotion classifier.}]
+classifier = pipeline("text-classification",
+                      model="NetworkIsLife/emotion-english-distilroberta-base",
+                      top_k=None, device="mps")
+classifier("I love this !")      # joy: 0.984, anger: 0.005, ...
+\end{lstlisting}
+
+\paragraph{Why classify sentence by sentence?}
+Classifying a whole description at once returns one dominant emotion and hides
+the others. For the description of \emph{Gilead}, the whole text is labelled
+\emph{fear} ($0.65$), but its first sentence is mostly \emph{surprise} ($0.73$)
+and its fourth sentence is \emph{fear} ($0.93$). A description can therefore
+contain several emotions in different sentences. We split each description
+$d_b$ on full stops into sentences $s_{b,1},\dots,s_{b,n_b}$ and classify each
+sentence.
+
+\paragraph{Aggregation by maximum.}
+A book is given, for each emotion, the \textbf{highest} probability reached by
+any of its sentences:
+\begin{equation}
+  \operatorname{score}_e(b) \;=\; \max_{j=1,\dots,n_b} \; p_e\big(s_{b,j}\big),
+  \qquad e\in\mathcal{E}.
+  \label{eq:max-emotion}
+\end{equation}
+The maximum is used rather than the mean so that one strongly emotional sentence
+is enough to mark the book (e.g.\ a single frightening sentence makes the book
+``suspenseful''), whereas an average would dilute it among neutral sentences.
+Note that the seven book scores no longer sum to one, since each comes from a
+possibly different sentence.
+
+Because the pipeline returns the seven emotions sorted by score, the code first
+sorts them alphabetically so that position $i$ always corresponds to the same
+emotion:
+
+\begin{lstlisting}[style=pycode, caption={Per-book maximum emotion score, Eq.~\eqref{eq:max-emotion}.}]
+emotion_labels = ["anger", "disgust", "fear", "joy",
+                  "neutral", "sadness", "surprise"]        # alphabetical
+
+def calculate_max_emotion_scores(predictions):
+    per_emotion_scores = {label: [] for label in emotion_labels}
+    for prediction in predictions:                    # one per sentence
+        sorted_predictions = sorted(prediction, key=lambda x: x["label"])
+        for index, label in enumerate(emotion_labels):
+            per_emotion_scores[label].append(sorted_predictions[index]["score"])
+    return {label: np.max(scores) for label, scores in per_emotion_scores.items()}
+
+isbn, emotion_scores = [], {label: [] for label in emotion_labels}
+for i in range(len(books)):                           # 5,197 books
+    isbn.append(books["isbn13"][i])
+    sentences   = books["description"][i].split(".")
+    predictions = classifier(sentences)
+    max_scores  = calculate_max_emotion_scores(predictions)
+    for label in emotion_labels:
+        emotion_scores[label].append(max_scores[label])
+
+emotions_df = pd.DataFrame(emotion_scores)
+emotions_df["isbn13"] = isbn
+books = pd.merge(books, emotions_df, on="isbn13")
+books.to_csv("books_with_categories.csv", index=False)
+\end{lstlisting}
+
+The final table has one row per book and 21 columns: the original metadata, the
+tagged description, the simple category, and the seven emotion scores.
+Table~\ref{tab:emotions} summarises the scores.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Emotion $e$ & Mean & Median & 75th pct. & Max \\
+\midrule
+anger    & 0.165 & 0.064 & 0.138 & 0.990 \\
+disgust  & 0.201 & 0.104 & 0.187 & 0.989 \\
+fear     & 0.309 & 0.094 & 0.580 & 0.995 \\
+joy      & 0.280 & 0.088 & 0.499 & 0.992 \\
+neutral  & 0.760 & 0.838 & 0.937 & 0.974 \\
+sadness  & 0.224 & 0.112 & 0.178 & 0.989 \\
+surprise & 0.174 & 0.079 & 0.199 & 0.983 \\
+\bottomrule
+\end{tabular}
+\caption{Distribution of $\operatorname{score}_e(b)$ over the $5{,}197$ books.}
+\label{tab:emotions}
+\end{table}
+
+\paragraph{Remark (empty sentences).}
+Splitting on \texttt{"."} also produces an empty string after the last full stop.
+The classifier still returns probabilities for it, always the same values
+(e.g.\ $p_{\text{anger}}=0.064$). Because of the maximum in
+Eq.~\eqref{eq:max-emotion}, these values act as a floor, which explains why the
+medians of anger ($0.064$), disgust ($0.104$), sadness ($0.112$) and
+surprise ($0.079$) sit exactly on them. Removing empty or very short
+sentences before classification would fix this.
+
+% =====================================================================
+\subsection{Summary of the Pipeline}
+\label{sec:br-summary}
+
+For every book $b$ the pipeline produces
+\begin{equation}
+  b \;\longmapsto\;
+  \Big(\;
+    \underbrace{\mathbf{e}_b \in \mathbb{R}^{D}}_{\text{semantic search}},\;
+    \underbrace{\text{simple\_category}_b}_{\text{filtering}},\;
+    \underbrace{\big(\operatorname{score}_e(b)\big)_{e\in\mathcal{E}}}_{\text{sorting by mood}}
+  \;\Big).
+\end{equation}
+A recommendation for a query $q$ is obtained by retrieving the nearest books
+with Eq.~\eqref{eq:topk}, keeping those in the requested category, and sorting
+them by the requested emotion score. Combining these three steps into a single
+function and an interactive interface is left as future work.
